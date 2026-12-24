@@ -88,6 +88,10 @@ struct CoreSplit {
     uint32_t num_cols_per_core_group_2;
     uint32_t shard_factor;
     bool use_sub_core_grids;
+    // When the work is divided by shards: the output buffer's cores, in shard order. Core i of this list holds
+    // shard i (ROUND_ROBIN_1D), and dspec.core_groups_tuple() puts its first cores in group 1, so the runtime
+    // args must walk these cores in this order rather than a device-wide row starting at (0, 0).
+    std::vector<CoreCoord> shard_cores;
 };
 
 // Output-tile work split. override_runtime_arguments recomputes it to know whether the second compute group exists.
@@ -156,7 +160,8 @@ CoreSplit split_output_tiles(
         .num_cols_per_core_group_1 = num_cols_per_core_group_1,
         .num_cols_per_core_group_2 = num_cols_per_core_group_2,
         .shard_factor = shard_factor,
-        .use_sub_core_grids = use_sub_core_grids};
+        .use_sub_core_grids = use_sub_core_grids,
+        .shard_cores = divide_by_shards ? dspec.cores_with_data() : std::vector<CoreCoord>{}};
 }
 
 void append_compute_run_args(
@@ -228,7 +233,8 @@ ttnn::device_operation::ProgramArtifacts FastReduceNCProgramFactory::create_prog
          num_cols_per_core_group_1,
          num_cols_per_core_group_2,
          shard_factor,
-         use_sub_core_grids] = split_output_tiles(operation_attributes, tensor_args, outputs);
+         use_sub_core_grids,
+         shard_cores] = split_output_tiles(operation_attributes, tensor_args, outputs);
 
     ////////////////////////////////////////////////////////////////////////////
     //                            ProgramSpec
@@ -423,7 +429,11 @@ ttnn::device_operation::ProgramArtifacts FastReduceNCProgramFactory::create_prog
     // reading pattern.
     std::vector<CoreCoord> ordered_cores;
     ordered_cores.reserve(use_sub_core_grids ? all_cores.num_cores() : num_cores_to_be_used);
-    if (use_sub_core_grids) {
+    if (!shard_cores.empty()) {
+        // Divided by shards: the shard grid may start anywhere and span several ranges, so take the buffer's own
+        // core order (see CoreSplit::shard_cores).
+        ordered_cores = shard_cores;
+    } else if (use_sub_core_grids) {
         for (const auto& range : all_cores.ranges()) {
             for (auto y = range.start_coord.y; y <= range.end_coord.y; ++y) {
                 for (auto x = range.start_coord.x; x <= range.end_coord.x; ++x) {
