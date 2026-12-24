@@ -362,3 +362,44 @@ def test_fast_reduce_nc_split_default_config_accumulates_in_fp32(device, n, dtyp
     left, right = ttnn.experimental.fast_reduce_nc_split(x, dim=0, split_output_width=32)
     torch.testing.assert_close(ttnn.to_torch(left).double(), exact[..., :32], rtol=1e-2, atol=0)
     torch.testing.assert_close(ttnn.to_torch(right).double(), exact[..., 32:], rtol=1e-2, atol=0)
+
+
+# dims=[0] on ND-sharded tensors with more output shards than device cores divides the work by shards. The
+# runtime args must follow the output buffer's core order: on a grid away from (0, 0) the op used to throw
+# "Core not in specified core ranges", and with the rows listed out of order a core wrote shards past the end.
+def _nd_sharded_memory_config(ranges):
+    grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(*start), ttnn.CoreCoord(*end)) for start, end in ranges])
+    nd_spec = ttnn.NdShardSpec(
+        ttnn.Shape([1, 1, 32, 32]),
+        grid,
+        ttnn.ShardOrientation.ROW_MAJOR,
+        ttnn.ShardDistributionStrategy.ROUND_ROBIN_1D,
+    )
+    return ttnn.MemoryConfig(ttnn.BufferType.L1, nd_spec)
+
+
+@pytest.mark.parametrize(
+    "ranges",
+    [
+        [((0, 0), (3, 0))],
+        [((1, 0), (4, 0))],
+        [((0, 1), (3, 1))],
+        [((0, 1), (3, 1)), ((0, 0), (3, 0))],
+    ],
+    ids=["origin", "offset_x", "offset_y", "rows_out_of_order"],
+)
+def test_fast_reduce_nc_nd_sharded_grid_placement(device, ranges):
+    torch.manual_seed(0)
+    grid_size = device.compute_with_storage_grid_size()
+    num_shards = grid_size.x * grid_size.y + 6  # more output shards than device cores
+    memory_config = _nd_sharded_memory_config(ranges)
+
+    torch_input = torch.randint(-2, 3, (2, 1, 32, 32 * num_shards), dtype=torch.bfloat16)
+    tt_input = ttnn.from_torch(
+        torch_input, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=memory_config
+    )
+
+    tt_output = ttnn.experimental.fast_reduce_nc(tt_input, dims=[0], memory_config=memory_config)
+
+    assert tt_output.memory_config() == memory_config
+    assert torch.equal(ttnn.to_torch(tt_output), torch.sum(torch_input, dim=0, keepdim=True))
